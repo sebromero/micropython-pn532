@@ -1,7 +1,9 @@
 {
     "urls": [
         ["pn532/__init__.py", "github:sebromero/micropython-pn532/src/pn532/__init__.py"],
-        ["pn532/pn532.py", "github:sebromero/micropython-pn532/src/pn532/pn532.py"]
+        ["pn532/pn532.py", "github:sebromero/micropython-pn532/src/pn532/pn532.py"],
+        ["pn532/mux.py", "github:sebromero/micropython-pn532/src/pn532/mux.py"],
+        ["pn532/watcher.py", "github:sebromero/micropython-pn532/src/pn532/watcher.py"]
     ],
     "deps": [],
     "version": "1.0.0"
