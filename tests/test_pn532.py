@@ -26,10 +26,13 @@ except ImportError:  # CPython
     time.ticks_diff = lambda a, b: a - b
 
 import pn532.pn532 as driver  # noqa: E402
+import pn532.watcher as watcher_module  # noqa: E402
 from fake_pn532 import (  # noqa: E402
     EchoIsoDep,
     FakeClock,
+    FakeMuxBus,
     FakePN532,
+    FakeRegisterDevice,
     MifareClassic,
     Ntag215,
     build_response,
@@ -42,6 +45,9 @@ from pn532 import (  # noqa: E402
     PN532Error,
     PN532ProtocolError,
     PN532TimeoutError,
+    CardWatcher,
+    I2CPort,
+    TCA9548A,
 )
 
 
@@ -57,11 +63,16 @@ class FakePin:
         self.history.append(v)
 
 
+def patch_clock(clock):
+    for module in (driver, watcher_module):
+        module.ticks_ms = clock.ticks_ms
+        module.ticks_diff = clock.ticks_diff
+    driver.sleep_ms = clock.sleep_ms
+
+
 def make(card=None, **kwargs):
     clock = FakeClock()
-    driver.sleep_ms = clock.sleep_ms
-    driver.ticks_ms = clock.ticks_ms
-    driver.ticks_diff = clock.ticks_diff
+    patch_clock(clock)
     chip = FakePN532(clock, card)
     return PN532(chip, **kwargs), chip, clock
 
@@ -341,6 +352,237 @@ def test_general_status_and_release():
 def test_debug_output_does_not_break_transfers():
     nfc, _, _ = make(MifareClassic(), debug=True)
     assert nfc.read_passive_target() is not None
+
+
+# -- I2C multiplexer -------------------------------------------------------------------
+
+
+def make_mux(*devices, **kwargs):
+    """``devices`` are ``(port, card)`` for PN532s or ``(port, device)`` otherwise."""
+    clock = FakeClock()
+    patch_clock(clock)
+    bus = FakeMuxBus(clock)
+    attached = []
+    for port, thing in devices:
+        if not isinstance(thing, FakeRegisterDevice):
+            thing = FakePN532(clock, thing)
+        attached.append(bus.attach(port, thing))
+    return bus, attached, TCA9548A(bus, **kwargs)
+
+
+def test_two_readers_behind_multiplexer():
+    card_a, card_b = MifareClassic(b"\x01\x02\x03\x04"), Ntag215()
+    bus, _, mux = make_mux((0, card_a), (3, card_b))
+    reader_a = PN532(mux.get_port(0))
+    reader_b = PN532(mux.get_port(3))
+    assert reader_a.read_passive_target().uid == card_a.uid
+    assert reader_b.read_passive_target().uid == card_b.uid
+    assert reader_a.read_passive_target().uid == card_a.uid
+
+
+def test_multiplexer_only_switches_when_port_changes():
+    bus, _, mux = make_mux((0, None), (1, None))
+    reader_a = PN532(mux.get_port(0))
+    reader_b = PN532(mux.get_port(1))
+    writes = bus.mux_writes
+    reader_b.firmware_version()
+    reader_b.firmware_version()
+    assert bus.mux_writes == writes  # still on port 1
+    reader_a.firmware_version()
+    assert bus.mux_writes == writes + 1 and bus.mask == 1 << 0
+
+
+def test_release_after_use_disconnects_all_channels():
+    bus, _, mux = make_mux((2, MifareClassic()), release_after_use=True)
+    reader = PN532(mux.get_port(2))
+    assert reader.read_passive_target() is not None
+    assert bus.mask == 0
+
+
+def test_concurrent_non_blocking_detection_behind_multiplexer():
+    card_a, card_b = MifareClassic(), Ntag215()
+    card_a.halted = card_b.halted = True
+    bus, chips, mux = make_mux((1, card_a), (2, card_b))
+    readers = [PN532(mux.get_port(p)) for p in (1, 2)]
+    for reader in readers:
+        reader.start_passive_target_detection()
+    assert [r.get_passive_target() for r in readers] == [None, None]
+    card_b.halted = False  # a tag appears on reader 2 only
+    chips[1].pending = (chips[1].clock.now, build_response(chips[1].handle(0x4A, b"")))
+    assert readers[0].get_passive_target() is None
+    assert readers[1].get_passive_target().uid == card_b.uid
+
+
+def test_reader_on_main_bus_is_unreachable_behind_multiplexer():
+    bus, _, _ = make_mux((0, None))
+    raises(PN532Error, PN532, bus)
+
+
+def test_multiplexer_write_failure_is_retried():
+    bus, _, mux = make_mux((0, None), (1, None))
+    PN532(mux.get_port(1))
+    reader = PN532(mux.get_port(0))
+    mux.select_port(1)  # route away from the reader
+    bus.fail_mux_writes = 1
+    assert reader.firmware_version()[0] == 0x32
+    assert bus.fail_mux_writes == 0  # the failure was actually hit
+
+
+def test_recovers_when_multiplexer_is_switched_externally():
+    bus, _, mux = make_mux((0, None))
+    reader = PN532(mux.get_port(0))
+    bus.writeto(0x70, b"\x00")  # e.g. a ModulinoHub deselecting all ports
+    assert reader.firmware_version()[0] == 0x32
+    assert bus.mask == 1 << 0
+
+
+def test_nested_blocks_across_ports():
+    bus, _, mux = make_mux((4, None), (5, None))
+    port4, port5 = mux.get_port(4), mux.get_port(5)
+    reader4, reader5 = PN532(port4), PN532(port5)
+    with port4:
+        reader4.firmware_version()
+        with port5:
+            reader5.firmware_version()
+        reader4.firmware_version()  # must be routed back to port 4
+        assert bus.mask == 1 << 4
+    assert mux.get_port(4) is port4
+    raises(ValueError, mux.get_port, 8)
+
+
+def test_with_block_keeps_channel_when_releasing():
+    bus, _, mux = make_mux((4, None), release_after_use=True)
+    port = mux.get_port(4)
+    reader = PN532(port)
+    with port:
+        writes = bus.mux_writes
+        reader.firmware_version()
+        assert bus.mask == 1 << 4 and bus.mux_writes == writes
+    assert bus.mask == 0
+
+
+def test_third_party_driver_through_port():
+    display = FakeRegisterDevice(0x3C)
+    bus, _, mux = make_mux((3, display), (0, None))
+    oled_bus = mux.get_port(3)
+    oled_bus.writeto_mem(0x3C, 0x10, b"\xab\xcd")
+    PN532(mux.get_port(0))  # switches the multiplexer away
+    assert oled_bus.readfrom_mem(0x3C, 0x10, 2) == b"\xab\xcd"
+    assert display.registers[0x10] == 0xAB
+
+
+def test_i2c_port_wraps_modulino_style_hub_port():
+    bus, _, _ = make_mux((5, MifareClassic()))
+
+    class HubPort:  # same shape as modulino.hub.ModulinoHubPort
+        def __enter__(self):
+            bus.writeto(0x70, bytes((1 << 5,)))
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            bus.writeto(0x70, b"\x00")
+
+    reader = PN532(I2CPort(bus, HubPort()))
+    assert reader.read_passive_target() is not None
+    assert bus.mask == 0
+
+
+def test_multiplexer_scan():
+    bus, _, mux = make_mux((2, None))
+    assert mux.get_port(2).scan() == [0x24]
+    assert mux.get_port(1).scan() == []
+
+
+# -- card watcher ------------------------------------------------------------------------
+
+
+def arrive(chip, card):
+    """Put ``card`` into the field, completing a search that is running."""
+    card.halted = False
+    if chip.pending == (None, None):
+        chip.pending = (chip.clock.now, build_response(chip.handle(0x4A, b"")))
+
+
+def run_watcher(watcher, clock, ms, step=50):
+    events = []
+    end = clock.now + ms
+    while clock.now < end:
+        event = watcher.update()
+        if event is not None:
+            events.append(event)
+        clock.sleep_ms(step)
+    return events
+
+
+def test_watcher_reports_arrival_once_and_removal():
+    card = MifareClassic()
+    card.halted = True
+    nfc, chip, clock = make(card)
+    watcher = CardWatcher(nfc, removed_after_ms=500)
+    log = []
+    watcher.on_card_arrived = lambda t: log.append(("in", t.uid))
+    watcher.on_card_removed = lambda t: log.append(("out", t.uid))
+    assert run_watcher(watcher, clock, 300) == []
+    arrive(chip, card)
+    assert run_watcher(watcher, clock, 2000) == [CardWatcher.ARRIVED]  # once, not per detection
+    assert watcher.present and watcher.target.uid == card.uid
+    card.halted = True  # taken away
+    assert run_watcher(watcher, clock, 1000) == [CardWatcher.REMOVED]
+    assert not watcher.present and watcher.target.uid == card.uid
+    arrive(chip, card)
+    assert run_watcher(watcher, clock, 300) == [CardWatcher.ARRIVED]
+    assert log == [("in", card.uid), ("out", card.uid), ("in", card.uid)]
+
+
+def test_watcher_reports_swapped_card():
+    card_a = MifareClassic(b"\x0a\x0a\x0a\x0a")
+    nfc, chip, clock = make(card_a)
+    watcher = CardWatcher(nfc)
+    removed = []
+    watcher.on_card_removed = lambda t: removed.append(t.uid)
+    assert run_watcher(watcher, clock, 200) == [CardWatcher.ARRIVED]
+    chip.card = MifareClassic(b"\x0b\x0b\x0b\x0b")  # swapped within removed_after_ms
+    assert run_watcher(watcher, clock, 200) == [CardWatcher.ARRIVED]
+    assert removed == [card_a.uid] and watcher.target.uid == b"\x0b\x0b\x0b\x0b"
+
+
+def test_card_can_be_read_right_after_arrival():
+    nfc, _, _ = make(MifareClassic())
+    watcher = CardWatcher(nfc)
+    event = None
+    while event is None:
+        event = watcher.update()
+    assert event == CardWatcher.ARRIVED
+    nfc.mifare_classic_authenticate(4, b"\xff" * 6)
+    nfc.mifare_classic_write_block(4, b"watcher works!!!")
+    assert nfc.mifare_classic_read_block(4) == b"watcher works!!!"
+    assert watcher.update() is None  # searching again, card still there
+
+
+def test_watcher_raises_reader_errors_and_recovers():
+    nfc, chip, clock = make(MifareClassic())
+    watcher = CardWatcher(nfc)
+    chip.fail_writes = 100
+    raises(PN532Error, watcher.update)
+    chip.fail_writes = 0
+    assert CardWatcher.ARRIVED in run_watcher(watcher, clock, 200)
+
+
+def test_watchers_behind_multiplexer():
+    card_a, card_b = MifareClassic(), Ntag215()
+    card_a.halted = card_b.halted = True
+    bus, chips, mux = make_mux((0, card_a), (1, card_b))
+    watchers = [CardWatcher(PN532(mux.get_port(p))) for p in (0, 1)]
+    clock = chips[0].clock
+    for w in watchers:
+        w.update()
+    arrive(chips[1], card_b)
+    for _ in range(5):
+        for w in watchers:
+            w.update()
+        clock.sleep_ms(50)
+    assert not watchers[0].present
+    assert watchers[1].present and watchers[1].target.uid == card_b.uid
 
 
 def run():

@@ -271,8 +271,9 @@ class PN532:
     """Driver for a PN532 connected over I2C.
 
     Args:
-        i2c: A ``machine.I2C`` or ``machine.SoftI2C`` instance. The PN532 uses
-            clock stretching; keep the bus at 100-400 kHz.
+        i2c: A ``machine.I2C`` or ``machine.SoftI2C`` instance, or a
+            multiplexer port from :py:meth:`pn532.TCA9548A.get_port`. The
+            PN532 uses clock stretching; keep the bus at 100-400 kHz.
         address: 7-bit I2C address of the PN532 (``0x24``).
         irq: Optional input ``machine.Pin`` (with pull-up) connected to the
             PN532 IRQ output. When given, readiness is signalled by the pin

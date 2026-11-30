@@ -302,3 +302,75 @@ class FakePN532:
                 self.card.halted = False
             return rsp + b"\x00"
         return b"\x7f"  # application error frame payload
+
+
+class FakeMuxBus:
+    """An I2C bus with a TCA9548A in front of the attached devices."""
+
+    def __init__(self, clock, address=0x70):
+        self.clock = clock
+        self.address = address
+        self.mask = 0
+        self.channels = {}  # port number -> device
+        self.mux_writes = 0
+        self.fail_mux_writes = 0
+
+    def attach(self, port, device):
+        self.channels[port] = device
+        return device
+
+    def _route(self, addr):
+        found = [
+            dev
+            for port, dev in self.channels.items()
+            if self.mask & (1 << port) and dev.ADDRESS == addr
+        ]
+        if not found:
+            self.clock.now += 1
+            raise OSError(19)  # nobody acknowledges the address
+        assert len(found) == 1, "address collision on mask 0x%02X" % self.mask
+        return found[0]
+
+    def writeto(self, addr, data):
+        if addr == self.address:
+            self.clock.now += 1
+            if self.fail_mux_writes:
+                self.fail_mux_writes -= 1
+                raise OSError(5)
+            assert len(data) == 1
+            self.mask = data[0]
+            self.mux_writes += 1
+            return 1
+        return self._route(addr).writeto(addr, data)
+
+    def readfrom_into(self, addr, buf):
+        return self._route(addr).readfrom_into(addr, buf)
+
+    def writeto_mem(self, addr, reg, data):
+        self.clock.now += 1
+        return self._route(addr).writeto_mem(addr, reg, data)
+
+    def readfrom_mem(self, addr, reg, n):
+        self.clock.now += 1
+        return self._route(addr).readfrom_mem(addr, reg, n)
+
+    def scan(self):
+        found = [self.address]
+        for port, dev in self.channels.items():
+            if self.mask & (1 << port) and dev.ADDRESS not in found:
+                found.append(dev.ADDRESS)
+        return sorted(found)
+
+
+class FakeRegisterDevice:
+    """A plain register-based I2C device (think sensor or display)."""
+
+    def __init__(self, address=0x3C):
+        self.ADDRESS = address
+        self.registers = bytearray(256)
+
+    def writeto_mem(self, addr, reg, data):
+        self.registers[reg : reg + len(data)] = data
+
+    def readfrom_mem(self, addr, reg, n):
+        return bytes(self.registers[reg : reg + n])

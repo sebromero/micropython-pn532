@@ -14,3 +14,5 @@ from .pn532 import (
     PN532TimeoutError,
     Target,
 )
+from .mux import I2CPort, TCA9548A, TCA9548APort
+from .watcher import CardWatcher
